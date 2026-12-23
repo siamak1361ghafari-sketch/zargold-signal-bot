@@ -28,14 +28,14 @@ def on_message(ws, message):
                     PRICE = price
                     LAST_UPDATE = time.time()
 
-                print("HIVA PRICE:", price)
+                print("HIVA PRICE:", price, flush=True)
 
     except Exception as e:
-        print("MESSAGE ERROR:", e)
+        print("MESSAGE ERROR:", e, flush=True)
 
 
 def on_open(ws):
-    print("HIVA CONNECTED")
+    print("HIVA CONNECTED", flush=True)
 
     ws.send(json.dumps({
         "action": "SubAdd",
@@ -44,11 +44,11 @@ def on_open(ws):
 
 
 def on_error(ws, error):
-    print("HIVA ERROR:", error)
+    print("HIVA ERROR:", error, flush=True)
 
 
 def on_close(ws, close_status_code, close_msg):
-    print("HIVA DISCONNECTED:", close_status_code, close_msg)
+    print("HIVA DISCONNECTED:", close_status_code, close_msg, flush=True)
 
 
 def hiva_worker():
@@ -68,9 +68,9 @@ def hiva_worker():
             )
 
         except Exception as e:
-            print("CONNECTION ERROR:", e)
+            print("CONNECTION ERROR:", e, flush=True)
 
-        print("RECONNECTING HIVA IN 5 SECONDS")
+        print("RECONNECTING HIVA IN 5 SECONDS", flush=True)
         time.sleep(5)
 
 
@@ -114,7 +114,9 @@ def health():
 def price():
     data = get_price_data()
 
-    return jsonify(data), (200 if data["valid"] else 503)
+    status_code = 200 if data["valid"] else 503
+
+    return jsonify(data), status_code
 
 
 if __name__ == "__main__":
@@ -125,8 +127,8 @@ if __name__ == "__main__":
 
     port = int(os.environ.get("PORT", 8080))
 
-    print("ZARGOLD STARTING")
-    print("PRICE SOURCE: HIVA")
+    print("ZARGOLD STARTING", flush=True)
+    print("PRICE SOURCE: HIVA", flush=True)
 
     app.run(
         host="0.0.0.0",
