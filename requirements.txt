@@ -1,2 +1,99 @@
-flask
-websocket-client
+
+import os
+import json
+import time
+import threading
+import requests
+import websocket
+from flask import Flask, jsonify
+
+app = Flask(__name__)
+
+PRICE = None
+LAST_UPDATE = 0
+
+def send_telegram(message):
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+
+    if not token or not chat_id:
+        print("TELEGRAM SETTINGS MISSING")
+        return False
+
+    try:
+        response = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data={
+                "chat_id": chat_id,
+                "text": message
+            },
+            timeout=15
+        )
+        print("TELEGRAM:", response.status_code, response.text)
+        return response.ok
+    except Exception as error:
+        print("TELEGRAM ERROR:", error)
+        return False
+
+def on_message(ws, message):
+    global PRICE, LAST_UPDATE
+    try:
+        data = json.loads(message)
+        if data.get("TSYM") == "gold" and data.get("P"):
+            PRICE = float(data["P"])
+            LAST_UPDATE = time.time()
+            print("HIVA PRICE:", PRICE)
+    except Exception as error:
+        print("ERROR:", error)
+
+def on_open(ws):
+    print("HIVA CONNECTED")
+    ws.send(json.dumps({
+        "action": "SubAdd",
+        "subs": ["0~hivaex~ounce~gold"]
+    }))
+
+def hiva_worker():
+    while True:
+        try:
+            ws = websocket.WebSocketApp(
+                "wss://hivaex.ir/ounce/ws/ounce/live-bars/",
+                on_open=on_open,
+                on_message=on_message
+            )
+            ws.run_forever(
+                ping_interval=20,
+                ping_timeout=10
+            )
+        except Exception as error:
+            print("CONNECTION ERROR:", error)
+        time.sleep(5)
+
+@app.route("/")
+def home():
+    return "ZARGOLD BOT ACTIVE"
+
+@app.route("/health")
+def health():
+    return jsonify({
+        "price": PRICE,
+        "age": round(time.time() - LAST_UPDATE, 1)
+        if LAST_UPDATE else None
+    })
+
+@app.route("/test-telegram")
+def test_telegram():
+    if send_telegram("ZARGOLD: Telegram connection test successful"):
+        return "Telegram test successful"
+    return "Telegram test failed", 500
+
+if __name__ == "__main__":
+    threading.Thread(
+        target=hiva_worker,
+        daemon=True
+    ).start()
+
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 10000))
+    )
