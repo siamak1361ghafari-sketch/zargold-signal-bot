@@ -1,4 +1,4 @@
-import os
+
 import json
 import time
 import threading
@@ -47,53 +47,4 @@ def home():
 
 @app.route("/health")
 def health():
-    return jsonify({
-        "price": PRICE,
-        "age": round(time.time() - LAST_UPDATE, 1)
-        if LAST_UPDATE else None
-    })
-
-if __name__ == "__main__":
-    threading.Thread(target=hiva_worker, daemon=True).start()
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
-
-
-import os
-import json
-import time
-import threading
-import requests
-import websocket
-from flask import Flask, jsonify
-
-app = Flask(__name__)
-
-PRICE = None
-LAST_UPDATE = 0
-
-def send_telegram(text):
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
-
-    if not token or not chat_id:
-        print("TELEGRAM SETTINGS MISSING")
-        return
-
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    try:
-        r = requests.post(
-            url,
-            data={"chat_id": chat_id, "text": text},
-            timeout=15
-        )
-        print("TELEGRAM:", r.status_code, r.text)
-    except Exception as e:
-        print("TELEGRAM ERROR:", e)
-
-def on_message(ws, message):
-    global PRICE, LAST_UPDATE
-    try:
-        data = json.loads(message)
-        if data.get("TSYM") == "gold" and data.get("P"):
-            PRICE = float(data["P"])
-            
+    return 
