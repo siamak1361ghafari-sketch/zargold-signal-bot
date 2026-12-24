@@ -3,6 +3,7 @@ import os
 import json
 import time
 import threading
+import requests
 import websocket
 from flask import Flask, jsonify
 
@@ -12,6 +13,35 @@ PRICE = None
 LAST_UPDATE = 0
 LOCK = threading.Lock()
 MAX_AGE = 15
+
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
+
+
+def send_telegram(message):
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        print("TELEGRAM SETTINGS MISSING", flush=True)
+        return False
+
+    try:
+        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+        response = requests.post(
+            url,
+            json={
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": message
+            },
+            timeout=15
+        )
+
+        print("TELEGRAM STATUS:", response.status_code, flush=True)
+        print("TELEGRAM RESPONSE:", response.text[:300], flush=True)
+
+        return response.ok
+
+    except Exception as e:
+        print("TELEGRAM ERROR:", str(e), flush=True)
+        return False
 
 
 def on_message(ws, message):
@@ -31,7 +61,7 @@ def on_message(ws, message):
                 print("HIVA PRICE:", price, flush=True)
 
     except Exception as e:
-        print("MESSAGE ERROR:", e, flush=True)
+        print("MESSAGE ERROR:", str(e), flush=True)
 
 
 def on_open(ws):
@@ -68,7 +98,7 @@ def hiva_worker():
             )
 
         except Exception as e:
-            print("CONNECTION ERROR:", e, flush=True)
+            print("CONNECTION ERROR:", str(e), flush=True)
 
         print("RECONNECTING HIVA IN 5 SECONDS", flush=True)
         time.sleep(5)
@@ -97,7 +127,7 @@ def get_price_data():
 
 @app.route("/")
 def home():
-    return "ZARGOLD BOT ACTIVE - HIVA PRICE BRIDGE"
+    return "ZARGOLD V3 ACTIVE - HIVA + TELEGRAM"
 
 
 @app.route("/health")
@@ -114,21 +144,23 @@ def health():
 def price():
     data = get_price_data()
 
-    status_code = 200 if data["valid"] else 503
-
-    return jsonify(data), status_code
+    return jsonify(data), 200 if data["valid"] else 503
 
 
 if __name__ == "__main__":
+    print("ZARGOLD V3 STARTING", flush=True)
+    print("PRICE SOURCE: HIVA", flush=True)
+
     threading.Thread(
         target=hiva_worker,
         daemon=True
     ).start()
 
-    port = int(os.environ.get("PORT", 8080))
+    send_telegram(
+        "✅ ZARGOLD V3 فعال شد؛ اتصال قیمت HIVA در حال راه‌اندازی است."
+    )
 
-    print("ZARGOLD STARTING", flush=True)
-    print("PRICE SOURCE: HIVA", flush=True)
+    port = int(os.environ.get("PORT", 8080))
 
     app.run(
         host="0.0.0.0",
