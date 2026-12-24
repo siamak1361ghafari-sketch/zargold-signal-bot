@@ -18,6 +18,8 @@ from flask import Flask, jsonify
 
 app = Flask(__name__)
 
+websocket.enableTrace(True)
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s"
@@ -25,7 +27,6 @@ logging.basicConfig(
 
 HIVA_WS = "wss://hivaex.ir/ounce/ws/ounce/live-bars/"
 HIVA_SUB = "0~hivaex~ounce~gold"
-
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 TD_KEY = os.getenv("TWELVE_DATA_API_KEY", "")
