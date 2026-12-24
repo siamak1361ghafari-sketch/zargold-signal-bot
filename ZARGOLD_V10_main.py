@@ -18,7 +18,7 @@ from flask import Flask, jsonify
 
 app = Flask(__name__)
 
-websocket.enableTrace(True)
+websocket.enableTrace(False)
 
 logging.basicConfig(
     level=logging.INFO,
