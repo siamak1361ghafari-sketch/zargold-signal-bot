@@ -1,330 +1,760 @@
-import os, re, json, time, sqlite3, threading, logging
-from datetime import datetime
-from zoneinfo import ZoneInfo
+
+import os
+import re
+import json
+import time
+import math
+import sqlite3
+import threading
+import logging
+from datetime import datetime, timezone
 
 import requests
 import websocket
 import pandas as pd
 from flask import Flask, jsonify
 
-# ZARGOLD - Hiva live price + Twelve Data candles
-# Manual signals only. This program never places trades.
-app = Flask(__name__)
-logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+# ==================================================
+# ZARGOLD - HIVA LIVE PRICE + SIGNAL + TELEGRAM
+# Manual trading only - No automatic orders
+# ==================================================
 
-HIVA_WS = 'wss://hivaex.ir/ounce/ws/ounce/live-bars/'
-HIVA_SUB = '0~hivaex~ounce~gold'
-TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
-CHAT_ID = os.getenv('TELEGRAM_CHAT_ID', '')
-TWELVE_KEY = os.getenv('TWELVE_DATA_API_KEY', '')
-DB = 'zargold.db'
+app = Flask(__name__)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s"
+)
+
+HIVA_WS = "wss://hivaex.ir/ounce/ws/ounce/live-bars/"
+HIVA_SUB = "0~hivaex~ounce~gold"
+
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+TWELVE_DATA_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
+
+DB_PATH = os.getenv("ZARGOLD_DB_PATH", "zargold.sqlite3")
+
 MAX_AGE = 15
 RISK = 4.0
+COOLDOWN = 15 * 60
+
 PRICE = None
 PRICE_AT = 0.0
 PRICE_LOCK = threading.Lock()
-LAST_SIGNAL_AT = 0.0
-LAST_SIGNAL_CANDLE = None
 
+LAST_SIGNAL_CANDLE = None
+LAST_SIGNAL_AT = 0.0
+
+STOP_EVENT = threading.Event()
+TELEGRAM_OFFSET = 0
+TELEGRAM_LOCK = threading.Lock()
+
+
+# ---------------- DATABASE ----------------
 
 def db():
-    return sqlite3.connect(DB, timeout=20)
+    con = sqlite3.connect(DB_PATH, timeout=30)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS trades (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            direction TEXT NOT NULL,
+            entry REAL NOT NULL,
+            sl REAL NOT NULL,
+            tp1 REAL NOT NULL,
+            tp2 REAL NOT NULL,
+            tp3 REAL NOT NULL,
+            status TEXT NOT NULL DEFAULT 'OPEN',
+            created_at TEXT NOT NULL
+        )
+    """)
+    con.commit()
+    return con
 
 
-def init_db():
-    with db() as c:
-        c.execute('''CREATE TABLE IF NOT EXISTS signals(
-            id INTEGER PRIMARY KEY AUTOINCREMENT, side TEXT, entry REAL,
-            sl REAL, tp1 REAL, tp2 REAL, tp3 REAL, status TEXT,
-            result TEXT DEFAULT '', created TEXT)''')
-
-
-def telegram(text):
-    if not TOKEN or not CHAT_ID:
-        logging.warning('Telegram environment variables are missing')
-        return False
+def save_trade(signal):
+    con = db()
     try:
-        r = requests.post(f'https://api.telegram.org/bot{TOKEN}/sendMessage',
-                          json={'chat_id': CHAT_ID, 'text': text}, timeout=15)
-        r.raise_for_status()
-        return bool(r.json().get('ok'))
-    except Exception as e:
-        logging.error('Telegram send: %s', e)
-        return False
+        cur = con.execute("""
+            INSERT INTO trades
+            (direction, entry, sl, tp1, tp2, tp3, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'OPEN', ?)
+        """, (
+            signal["direction"],
+            signal["entry"],
+            signal["sl"],
+            signal["tp1"],
+            signal["tp2"],
+            signal["tp3"],
+            datetime.now(timezone.utc).isoformat()
+        ))
+        con.commit()
+        return cur.lastrowid
+    finally:
+        con.close()
 
 
-def parse_hiva(obj):
-    if isinstance(obj, bytes):
-        obj = obj.decode('utf-8', 'ignore')
-    if isinstance(obj, str):
-        try:
-            return parse_hiva(json.loads(obj))
-        except Exception:
-            m = re.search(r'["\']?(?:P|price|last)["\']?\s*[:=]\s*["\']?([0-9]+(?:\.[0-9]+)?)', obj, re.I)
-            return float(m.group(1)) if m else None
-    if isinstance(obj, list):
-        for item in obj:
-            p = parse_hiva(item)
-            if p:
-                return p
-    if isinstance(obj, dict):
-        sym = str(obj.get('TSYM', obj.get('symbol', 'gold'))).lower()
-        if sym and not any(x in sym for x in ('gold', 'ounce')):
-            return None
-        for k in ('P', 'price', 'last', 'p'):
-            try:
-                p = float(obj[k])
-                if p > 0:
-                    return p
-            except (KeyError, TypeError, ValueError):
-                pass
-        for k in ('data', 'result'):
-            if k in obj:
-                p = parse_hiva(obj[k])
-                if p:
-                    return p
+def update_trade(trade_id, status):
+    con = db()
+    try:
+        cur = con.execute(
+            "UPDATE trades SET status=? WHERE id=? AND status='OPEN'",
+            (status, trade_id)
+        )
+        con.commit()
+        return cur.rowcount > 0
+    finally:
+        con.close()
+
+
+def trade_stats():
+    con = db()
+    try:
+        rows = con.execute("""
+            SELECT status, COUNT(*) FROM trades GROUP BY status
+        """).fetchall()
+        return {status: count for status, count in rows}
+    finally:
+        con.close()
+
+
+# ---------------- HIVA PRICE ----------------
+
+def parse_hiva(message):
+    try:
+        data = json.loads(message)
+
+        if isinstance(data, list):
+            items = data
+        else:
+            items = [data]
+
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+
+            symbol = item.get("TSYM")
+            raw_price = item.get("P", item.get("price"))
+
+            if raw_price is None:
+                continue
+
+            if symbol is not None and str(symbol).lower() != "gold":
+                continue
+
+            price = float(raw_price)
+
+            if math.isfinite(price) and price > 0:
+                return price
+
+    except Exception as exc:
+        logging.warning("HIVA MESSAGE PARSE: %s", exc)
+
     return None
 
 
 def on_hiva_message(ws, message):
     global PRICE, PRICE_AT
-    p = parse_hiva(message)
-    if p:
+
+    logging.info("HIVA RAW MESSAGE: %s", str(message)[:400])
+
+    price = parse_hiva(message)
+
+    if price is not None:
         with PRICE_LOCK:
-            PRICE, PRICE_AT = p, time.time()
-        logging.info('HIVA PRICE: %.2f', p)
+            PRICE = price
+            PRICE_AT = time.time()
+
+        logging.info("HIVA PRICE: %.2f", price)
 
 
-def hiva_loop():
-    while True:
+def hiva_worker():
+    while not STOP_EVENT.is_set():
         try:
+            def opened(ws):
+                logging.info("HIVA CONNECTED - SUBSCRIBING")
+                ws.send(HIVA_SUB)
+
+            def closed(ws, code, reason):
+                logging.warning(
+                    "HIVA CLOSED: code=%s reason=%s",
+                    code, reason
+                )
+
             ws = websocket.WebSocketApp(
                 HIVA_WS,
-                on_open=lambda w: w.send(HIVA_SUB),
+                on_open=opened,
                 on_message=on_hiva_message,
-                on_error=lambda w, e: logging.error('Hiva websocket: %s', e),
-                on_close=lambda w, code, msg: logging.warning('Hiva disconnected'))
-            ws.run_forever(ping_interval=20, ping_timeout=10)
-        except Exception as e:
-            logging.error('Hiva loop: %s', e)
-        time.sleep(5)
+                on_error=lambda ws, err: logging.error(
+                    "HIVA WS ERROR: %s", err
+                ),
+                on_close=closed,
+                header=[
+                    "Origin: https://hivaex.ir",
+                    "User-Agent: Mozilla/5.0"
+                ]
+            )
+
+            ws.run_forever(
+                ping_interval=20,
+                ping_timeout=10
+            )
+
+        except Exception:
+            logging.exception("HIVA WORKER ERROR")
+
+        STOP_EVENT.wait(5)
 
 
 def live_price():
     with PRICE_LOCK:
-        p, stamp = PRICE, PRICE_AT
-    if p is None:
-        return None, 'هنوز قیمت از هیوا دریافت نشده است.'
-    age = time.time() - stamp
-    if age > MAX_AGE:
-        return None, f'قیمت هیوا قدیمی است ({age:.0f} ثانیه).'
-    return p, None
+        price = PRICE
+        updated = PRICE_AT
+
+    age = time.time() - updated if updated else None
+
+    valid = (
+        price is not None
+        and age is not None
+        and age <= MAX_AGE
+    )
+
+    return {
+        "price": price if valid else None,
+        "age": round(age, 2) if age is not None else None,
+        "valid": valid,
+        "source": "HIVA"
+    }
 
 
-def get_candles():
-    if not TWELVE_KEY:
-        raise RuntimeError('TWELVE_DATA_API_KEY تنظیم نشده است.')
-    r = requests.get('https://api.twelvedata.com/time_series', params={
-        'symbol': 'XAU/USD', 'interval': '5min', 'outputsize': 500,
-        'timezone': 'UTC', 'apikey': TWELVE_KEY}, timeout=25)
-    r.raise_for_status()
-    payload = r.json()
-    if 'values' not in payload:
-        raise RuntimeError(payload.get('message', str(payload)))
-    df = pd.DataFrame(payload['values'])
-    df['datetime'] = pd.to_datetime(df['datetime'], utc=True)
-    for k in ('open', 'high', 'low', 'close'):
-        df[k] = pd.to_numeric(df[k], errors='coerce')
-    return df.dropna().sort_values('datetime').set_index('datetime')
+# ---------------- CANDLE DATA ----------------
+
+def get_candles(interval, outputsize=500):
+    if not TWELVE_DATA_KEY:
+        raise RuntimeError("TWELVE_DATA_API_KEY تنظیم نشده است")
+
+    response = requests.get(
+        "https://api.twelvedata.com/time_series",
+        params={
+            "symbol": "XAU/USD",
+            "interval": interval,
+            "outputsize": outputsize,
+            "apikey": TWELVE_DATA_KEY,
+            "format": "JSON"
+        },
+        timeout=20
+    )
+
+    response.raise_for_status()
+    data = response.json()
+
+    if "values" not in data:
+        raise RuntimeError(
+            "Twelve Data: " + str(data.get("message", data))
+        )
+
+    frame = pd.DataFrame(data["values"])
+
+    for col in ["open", "high", "low", "close"]:
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
+
+    frame["datetime"] = pd.to_datetime(
+        frame["datetime"], utc=True
+    )
+
+    frame = frame.dropna().sort_values("datetime")
+
+    # Exclude the currently forming candle.
+    now = pd.Timestamp.now(tz="UTC")
+    frame = frame[frame["datetime"] < now]
+
+    return frame.reset_index(drop=True)
 
 
-def resample_closed(df, rule):
-    out = df.resample(rule, label='left', closed='left').agg({
-        'open': 'first', 'high': 'max', 'low': 'min', 'close': 'last'}).dropna()
-    now = pd.Timestamp.now(tz='UTC')
-    return out[out.index + pd.Timedelta(rule) <= now]
+# ---------------- INDICATORS ----------------
+
+def calculate_indicators(frame):
+    close = frame["close"]
+    high = frame["high"]
+    low = frame["low"]
+
+    if len(frame) < 60:
+        raise RuntimeError("تعداد کندل‌ها کافی نیست")
+
+    ema20 = close.ewm(span=20, adjust=False).mean()
+    ema50 = close.ewm(span=50, adjust=False).mean()
+
+    delta = close.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+
+    avg_gain = gain.ewm(
+        alpha=1/14, adjust=False, min_periods=14
+    ).mean()
+
+    avg_loss = loss.ewm(
+        alpha=1/14, adjust=False, min_periods=14
+    ).mean()
+
+    rs = avg_gain / avg_loss.replace(0, float("nan"))
+    rsi = 100 - (100 / (1 + rs))
+
+    previous_close = close.shift(1)
+
+    tr = pd.concat([
+        high - low,
+        (high - previous_close).abs(),
+        (low - previous_close).abs()
+    ], axis=1).max(axis=1)
+
+    atr = tr.ewm(
+        alpha=1/14, adjust=False, min_periods=14
+    ).mean()
+
+    up = high.diff()
+    down = -low.diff()
+
+    plus_dm = up.where(
+        (up > down) & (up > 0), 0.0
+    )
+
+    minus_dm = down.where(
+        (down > up) & (down > 0), 0.0
+    )
+
+    atr_smooth = tr.ewm(
+        alpha=1/14, adjust=False, min_periods=14
+    ).mean()
+
+    pdi = 100 * plus_dm.ewm(
+        alpha=1/14, adjust=False
+    ).mean() / atr_smooth
+
+    mdi = 100 * minus_dm.ewm(
+        alpha=1/14, adjust=False
+    ).mean() / atr_smooth
+
+    dx = (
+        100 * (pdi - mdi).abs() /
+        (pdi + mdi).replace(0, float("nan"))
+    )
+
+    adx = dx.ewm(
+        alpha=1/14, adjust=False, min_periods=14
+    ).mean()
+
+    return {
+        "ema20": float(ema20.iloc[-1]),
+        "ema50": float(ema50.iloc[-1]),
+        "rsi": float(rsi.iloc[-1]),
+        "atr": float(atr.iloc[-1]),
+        "pdi": float(pdi.iloc[-1]),
+        "mdi": float(mdi.iloc[-1]),
+        "adx": float(adx.iloc[-1]),
+        "close": float(close.iloc[-1]),
+        "candle_time": str(frame["datetime"].iloc[-1])
+    }
 
 
-def indicators(df):
-    if len(df) < 60:
-        raise RuntimeError('کندل بسته‌شده کافی نیست.')
-    x = df.copy()
-    c, h, l = x.close, x.high, x.low
-    x['ema20'] = c.ewm(span=20, adjust=False).mean()
-    x['ema50'] = c.ewm(span=50, adjust=False).mean()
-    d = c.diff()
-    gain, loss = d.clip(lower=0), -d.clip(upper=0)
-    ag = gain.ewm(alpha=1/14, adjust=False).mean()
-    al = loss.ewm(alpha=1/14, adjust=False).mean()
-    x['rsi'] = 100 - 100 / (1 + ag / al.replace(0, 1e-9))
-    prev = c.shift(1)
-    tr = pd.concat([h-l, (h-prev).abs(), (l-prev).abs()], axis=1).max(axis=1)
-    x['atr'] = tr.ewm(alpha=1/14, adjust=False).mean()
-    up, down = h.diff(), -l.diff()
-    plus = up.where((up > down) & (up > 0), 0)
-    minus = down.where((down > up) & (down > 0), 0)
-    atr = x.atr.replace(0, 1e-9)
-    pdi = 100 * plus.ewm(alpha=1/14, adjust=False).mean() / atr
-    mdi = 100 * minus.ewm(alpha=1/14, adjust=False).mean() / atr
-    dx = 100 * (pdi-mdi).abs() / (pdi+mdi).replace(0, 1e-9)
-    x['pdi'], x['mdi'] = pdi, mdi
-    x['adx'] = dx.ewm(alpha=1/14, adjust=False).mean()
-    return x.dropna()
-
-
-def blocked_hours():
-    n = datetime.now(ZoneInfo('America/New_York'))
-    return (n.weekday() == 4 and n.hour >= 17) or (n.weekday() in (0,1,2,3) and n.hour == 17)
-
+# ---------------- SIGNAL ENGINE ----------------
 
 def analyze():
-    global LAST_SIGNAL_AT, LAST_SIGNAL_CANDLE
-    price, err = live_price()
-    if err:
-        return {'decision': 'NO ENTRY', 'reason': err}
-    if blocked_hours():
-        return {'decision': 'NO ENTRY', 'reason': 'محدودیت ساعت بازار'}
-    raw = get_candles()
-    frames = {
-        '5m': indicators(raw),
-        '15m': indicators(resample_closed(raw, '15min')),
-        '1h': indicators(resample_closed(raw, '1h')),
-        '4h': indicators(resample_closed(raw, '4h'))}
-    required = {'5m': 100, '15m': 60, '1h': 60, '4h': 30}
-    for name, count in required.items():
-        if len(frames[name]) < count:
-            return {'decision': 'NO ENTRY', 'reason': f'کندل کامل {name} کافی نیست.'}
-    rows = {k: v.iloc[-1] for k, v in frames.items()}
-    trends = {k: ('BUY' if r.ema20 > r.ema50 else 'SELL' if r.ema20 < r.ema50 else 'NONE') for k,r in rows.items()}
-    if len(set(trends.values())) != 1 or 'NONE' in trends.values():
-        return {'decision': 'NO ENTRY', 'reason': 'روند تایم‌فریم‌ها هم‌جهت نیست.'}
-    side, r = trends['5m'], rows['5m']
-    candle = frames['5m'].iloc[-1]
-    candle_range = float(candle.high - candle.low)
-    if candle_range <= 0:
-        return {'decision': 'NO ENTRY', 'reason': 'کندل نامعتبر'}
-    close_pos = float(candle.close-candle.low) / candle_range
-    if float(r.adx) < 18:
-        return {'decision': 'NO ENTRY', 'reason': 'ADX کمتر از 18'}
-    if side == 'BUY':
-        if not 54 <= r.rsi <= 68 or r.pdi <= r.mdi or close_pos < .65:
-            return {'decision': 'NO ENTRY', 'reason': 'فیلترهای خرید تأیید نشد.'}
-        sl, t1, t2, t3 = price-4, price+4, price+6, price+8
-    else:
-        if not 32 <= r.rsi <= 46 or r.mdi <= r.pdi or close_pos > .35:
-            return {'decision': 'NO ENTRY', 'reason': 'فیلترهای فروش تأیید نشد.'}
-        sl, t1, t2, t3 = price+4, price-4, price-6, price-8
-    if abs(price-float(candle.close)) > float(r.atr)*.75:
-        return {'decision': 'NO ENTRY', 'reason': 'فاصله قیمت از کندل زیاد است.'}
-    if time.time()-LAST_SIGNAL_AT < 900:
-        return {'decision': 'NO ENTRY', 'reason': 'حداقل ۱۵ دقیقه فاصله بین سیگنال‌ها رعایت نشده.'}
-    candle_id = str(frames['5m'].index[-1])
-    if candle_id == LAST_SIGNAL_CANDLE:
-        return {'decision': 'NO ENTRY', 'reason': 'برای این کندل قبلاً بررسی سیگنال انجام شده.'}
-    with db() as con:
-        opened = con.execute("SELECT COUNT(*) FROM signals WHERE status='ENTERED'").fetchone()[0]
-        if opened:
-            return {'decision': 'NO ENTRY', 'reason': 'یک معامله ثبت‌شده هنوز باز است.'}
-        cur = con.execute('''INSERT INTO signals(side,entry,sl,tp1,tp2,tp3,status,created)
-            VALUES(?,?,?,?,?,?,?,?)''', (side,price,sl,t1,t2,t3,'WAITING',datetime.utcnow().isoformat()))
-        sid = cur.lastrowid
-    LAST_SIGNAL_AT, LAST_SIGNAL_CANDLE = time.time(), candle_id
-    return {'decision': side, 'id': sid, 'entry': round(price,2), 'sl': round(sl,2),
-            'tp1': round(t1,2), 'tp2': round(t2,2), 'tp3': round(t3,2),
-            'rsi': round(float(r.rsi),1), 'adx': round(float(r.adx),1), 'trends': trends}
+    result = {
+        "status": "NO ENTRY",
+        "reasons": [],
+        "source": "HIVA"
+    }
 
+    price_data = live_price()
 
-def analyze_and_notify():
-    try:
-        result = analyze()
-        if result['decision'] in ('BUY','SELL'):
-            msg = (f"ZARGOLD #{result['id']}\n{result['decision']}\n"
-                   f"Entry: {result['entry']}\nSL: {result['sl']}\n"
-                   f"TP1: {result['tp1']}\nTP2: {result['tp2']}\nTP3: {result['tp3']}\n"
-                   f"RSI: {result['rsi']} | ADX: {result['adx']}\n"
-                   f"برای ثبت ورود دستی: /enter {result['id']}\nمعامله خودکار انجام نمی‌شود.")
-            telegram(msg)
+    if not price_data["valid"]:
+        result["reasons"].append(
+            "قیمت زنده هیوا تازه نیست؛ ورود ممنوع"
+        )
+        result["price"] = None
+        result["price_age"] = price_data["age"]
         return result
-    except Exception as e:
-        logging.exception('Analysis failed')
-        return {'decision': 'ERROR', 'reason': str(e)}
+
+    result["price"] = price_data["price"]
+    result["price_age"] = price_data["age"]
+
+    intervals = {
+        "5m": "5min",
+        "15m": "15min",
+        "1h": "1h",
+        "4h": "4h"
+    }
+
+    indicators = {}
+
+    try:
+        for tf, interval in intervals.items():
+            candles = get_candles(interval, 500)
+            indicators[tf] = calculate_indicators(candles)
+
+    except Exception as exc:
+        result["reasons"].append(str(exc))
+        return result
+
+    result["timeframes"] = indicators
+
+    trends = {}
+
+    for tf, values in indicators.items():
+        if values["ema20"] > values["ema50"]:
+            trends[tf] = "UP"
+        elif values["ema20"] < values["ema50"]:
+            trends[tf] = "DOWN"
+        else:
+            trends[tf] = "FLAT"
+
+    if all(value == "UP" for value in trends.values()):
+        direction = "BUY"
+
+    elif all(value == "DOWN" for value in trends.values()):
+        direction = "SELL"
+
+    else:
+        result["reasons"].append(
+            "روند چهار تایم‌فریم هم‌جهت نیست"
+        )
+        return result
+
+    base = indicators["5m"]
+
+    if base["adx"] < 18:
+        result["reasons"].append("ADX کمتر از 18 است")
+        return result
+
+    if direction == "BUY":
+        if not (54 <= base["rsi"] <= 68):
+            result["reasons"].append("RSI خرید تأیید نمی‌کند")
+            return result
+
+        if base["pdi"] <= base["mdi"]:
+            result["reasons"].append("DMI خرید تأیید نمی‌کند")
+            return result
+
+    else:
+        if not (32 <= base["rsi"] <= 46):
+            result["reasons"].append("RSI فروش تأیید نمی‌کند")
+            return result
+
+        if base["mdi"] <= base["pdi"]:
+            result["reasons"].append("DMI فروش تأیید نمی‌کند")
+            return result
+
+    price = float(price_data["price"])
+    candle_close = base["close"]
+    atr = base["atr"]
+
+    if atr <= 0 or abs(price - candle_close) > atr * 0.75:
+        result["reasons"].append(
+            "فاصله قیمت هیوا از کندل بیش از حد مجاز است"
+        )
+        return result
+
+    # Candle close position filter
+    candle = get_candles("5min", 500).iloc[-1]
+    candle_range = float(candle["high"] - candle["low"])
+
+    if candle_range <= 0:
+        result["reasons"].append("دامنه کندل معتبر نیست")
+        return result
+
+    close_position = (
+        float(candle["close"]) - float(candle["low"])
+    ) / candle_range
+
+    if direction == "BUY" and close_position < 0.65:
+        result["reasons"].append(
+            "موقعیت بسته‌شدن کندل برای خرید مناسب نیست"
+        )
+        return result
+
+    if direction == "SELL" and close_position > 0.35:
+        result["reasons"].append(
+            "موقعیت بسته‌شدن کندل برای فروش مناسب نیست"
+        )
+        return result
+
+    entry = round(price, 2)
+
+    if direction == "BUY":
+        sl = entry - RISK
+        tp1 = entry + 4
+        tp2 = entry + 6
+        tp3 = entry + 8
+    else:
+        sl = entry + RISK
+        tp1 = entry - 4
+        tp2 = entry - 6
+        tp3 = entry - 8
+
+    result.update({
+        "status": direction,
+        "direction": direction,
+        "entry": entry,
+        "sl": round(sl, 2),
+        "tp1": round(tp1, 2),
+        "tp2": round(tp2, 2),
+        "tp3": round(tp3, 2),
+        "reasons": [
+            "روند چهار تایم‌فریم هم‌جهت است",
+            "فیلترهای RSI، DMI، ADX و کندل تأیید شده‌اند",
+            "قیمت ورود از هیوا دریافت شده است"
+        ]
+    })
+
+    return result
 
 
-def stats_text():
-    with db() as con:
-        wins = con.execute("SELECT COUNT(*) FROM signals WHERE result='WIN'").fetchone()[0]
-        losses = con.execute("SELECT COUNT(*) FROM signals WHERE result='LOSS'").fetchone()[0]
-        waiting = con.execute("SELECT COUNT(*) FROM signals WHERE status='WAITING'").fetchone()[0]
-        entered = con.execute("SELECT COUNT(*) FROM signals WHERE status='ENTERED'").fetchone()[0]
-    total = wins+losses
-    rate = round(100*wins/total,1) if total else 0
-    return f'برد: {wins}\nباخت: {losses}\nدر انتظار: {waiting}\nورود ثبت‌شده: {entered}\nدرصد برد: {rate}%'
+# ---------------- TELEGRAM ----------------
+
+def send_telegram(message):
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        logging.warning("TELEGRAM SETTINGS MISSING")
+        return False
+
+    try:
+        response = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+            json={
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": message
+            },
+            timeout=15
+        )
+
+        logging.info("TELEGRAM STATUS: %s", response.status_code)
+        return response.ok
+
+    except Exception:
+        logging.exception("TELEGRAM SEND ERROR")
+        return False
 
 
-def telegram_loop():
-    offset = None
-    while True:
+def format_signal(signal):
+    if signal["status"] not in ("BUY", "SELL"):
+        return (
+            "ZARGOLD\n"
+            "⛔ فعلاً ورود نداریم\n\n"
+            + "\n".join(signal.get("reasons", []))
+        )
+
+    return (
+        f"ZARGOLD {signal['status']}\n"
+        f"منبع قیمت: HIVA\n"
+        f"ورود: {signal['entry']}\n"
+        f"حد ضرر: {signal['sl']}\n"
+        f"TP1: {signal['tp1']}\n"
+        f"TP2: {signal['tp2']}\n"
+        f"TP3: {signal['tp3']}\n\n"
+        f"ریسک ثابت: 4 دلار\n"
+        f"سن قیمت: {signal['price_age']} ثانیه\n"
+        "اجرای معامله فقط دستی است."
+    )
+
+
+def handle_command(text):
+    text = text.strip()
+    command, _, argument = text.partition(" ")
+
+    if command in ("/start", "/help"):
+        return (
+            "ZARGOLD\n\n"
+            "/status - قیمت زنده هیوا\n"
+            "/check - بررسی سیگنال\n"
+            "/stats - آمار معاملات\n"
+            "/enter ID - ثبت ورود دستی\n"
+            "/win ID - ثبت برد\n"
+            "/loss ID - ثبت باخت"
+        )
+
+    if command == "/status":
+        data = live_price()
+
+        if not data["valid"]:
+            return (
+                "قیمت زنده هیوا در دسترس نیست.\n"
+                f"سن آخرین قیمت: {data['age']}"
+            )
+
+        return (
+            f"قیمت زنده HIVA: {data['price']}\n"
+            f"سن قیمت: {data['age']} ثانیه"
+        )
+
+    if command == "/check":
+        global LAST_SIGNAL_CANDLE, LAST_SIGNAL_AT
+
+        signal = analyze()
+
+        if signal["status"] in ("BUY", "SELL"):
+            candle_id = signal["timeframes"]["5m"]["candle_time"]
+            now = time.time()
+
+            if candle_id == LAST_SIGNAL_CANDLE:
+                return "این کندل قبلاً بررسی و سیگنال آن ثبت شده است."
+
+            if now - LAST_SIGNAL_AT < COOLDOWN:
+                return "فاصله زمانی مجاز بین سیگنال‌ها هنوز کامل نشده است."
+
+            con = db()
+            try:
+                opened = con.execute(
+                    "SELECT COUNT(*) FROM trades WHERE status IN ('OPEN','ENTERED')"
+                ).fetchone()[0]
+            finally:
+                con.close()
+
+            if opened:
+                return "یک معامله باز ثبت شده است؛ ابتدا نتیجه آن را مشخص کنید."
+
+            trade_id = save_trade(signal)
+            LAST_SIGNAL_CANDLE = candle_id
+            LAST_SIGNAL_AT = now
+
+            return format_signal(signal) + f"\n\nشناسه ثبت: {trade_id}"
+
+        return format_signal(signal)
+
+    if command == "/stats":
+        stats = trade_stats()
+        return (
+            "آمار معاملات ثبت‌شده:\n"
+            f"باز: {stats.get('OPEN', 0) + stats.get('ENTERED', 0)}\n"
+            f"برد: {stats.get('WIN', 0)}\n"
+            f"باخت: {stats.get('LOSS', 0)}\n"
+            f"نامشخص: {stats.get('AMBIGUOUS', 0)}"
+        )
+
+    match = re.fullmatch(r"/(enter|win|loss)\s+(\d+)", text)
+
+    if match:
+        action = match.group(1)
+        trade_id = int(match.group(2))
+
+        if action == "enter":
+            ok = update_trade(trade_id, "ENTERED")
+            return "ورود دستی ثبت شد." if ok else "شناسه باز پیدا نشد."
+
+        if action == "win":
+            ok = update_trade(trade_id, "WIN")
+            return "برد ثبت شد." if ok else "شناسه باز پیدا نشد."
+
+        if action == "loss":
+            ok = update_trade(trade_id, "LOSS")
+            return "باخت ثبت شد." if ok else "شناسه باز پیدا نشد."
+
+    return "دستور نامعتبر است. /help را بفرستید."
+
+
+def telegram_worker():
+    global TELEGRAM_OFFSET
+
+    if not TELEGRAM_TOKEN:
+        logging.warning("TELEGRAM TOKEN NOT SET")
+        return
+
+    api = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
+
+    while not STOP_EVENT.is_set():
         try:
-            params = {'timeout': 20}
-            if offset is not None: params['offset'] = offset
-            data = requests.get(f'https://api.telegram.org/bot{TOKEN}/getUpdates', params=params, timeout=25).json()
-            for u in data.get('result', []):
-                offset = u['update_id']+1
-                m = u.get('message', {})
-                if str(m.get('chat',{}).get('id')) != CHAT_ID: continue
-                cmd = m.get('text','').strip().split()
-                if not cmd: continue
-                name = cmd[0].lower()
-                if name in ('/start','/help'):
-                    telegram('ZARGOLD\n/status قیمت\n/check تحلیل\n/stats آمار\n/enter ID ثبت ورود دستی\n/win ID ثبت برد\n/loss ID ثبت باخت')
-                elif name == '/status':
-                    p,e = live_price(); telegram(f'HIVA: {p:.2f}' if not e else e)
-                elif name == '/stats': telegram(stats_text())
-                elif name == '/check':
-                    x = analyze_and_notify()
-                    if x['decision'] not in ('BUY','SELL'): telegram(f"{x['decision']}: {x.get('reason','')}")
-                elif name in ('/enter','/win','/loss') and len(cmd)>1:
-                    try:
-                        sid = int(cmd[1])
-                        with db() as con:
-                            row = con.execute('SELECT status FROM signals WHERE id=?',(sid,)).fetchone()
-                            if not row: telegram('شناسه پیدا نشد.'); continue
-                            if name == '/enter' and row[0] == 'WAITING':
-                                con.execute("UPDATE signals SET status='ENTERED' WHERE id=?",(sid,)); telegram(f'ورود دستی #{sid} ثبت شد.')
-                            elif name in ('/win','/loss') and row[0] == 'ENTERED':
-                                res = 'WIN' if name == '/win' else 'LOSS'
-                                con.execute("UPDATE signals SET status='CLOSED',result=? WHERE id=?",(res,sid)); telegram(f'{res} برای #{sid} ثبت شد.')
-                            else: telegram('وضعیت سیگنال برای این دستور مناسب نیست.')
-                    except ValueError: telegram('مثال: /enter 12')
-        except Exception as e:
-            logging.error('Telegram polling: %s', e)
+            response = requests.get(
+                api + "/getUpdates",
+                params={
+                    "offset": TELEGRAM_OFFSET,
+                    "timeout": 25
+                },
+                timeout=35
+            )
+
+            data = response.json()
+
+            if not data.get("ok"):
+                time.sleep(5)
+                continue
+
+            for update in data.get("result", []):
+                TELEGRAM_OFFSET = update["update_id"] + 1
+
+                message = update.get("message", {})
+                chat = message.get("chat", {})
+                chat_id = str(chat.get("id", ""))
+
+                # Only respond to the configured private chat.
+                if TELEGRAM_CHAT_ID and chat_id != TELEGRAM_CHAT_ID:
+                    continue
+
+                text = message.get("text", "")
+
+                if not text:
+                    continue
+
+                answer = handle_command(text)
+                send_telegram(answer)
+
+        except Exception:
+            logging.exception("TELEGRAM POLLING ERROR")
             time.sleep(5)
 
 
-@app.get('/')
+# ---------------- WEB ENDPOINTS ----------------
+
+@app.route("/")
 def home():
-    p,e = live_price()
-    return jsonify({'app':'ZARGOLD','status':'ok','hiva_price':p,'price_error':e,'manual_trading_only':True})
+    return jsonify({
+        "app": "ZARGOLD",
+        "status": "running",
+        "price_source": "HIVA",
+        "manual_trading_only": True
+    })
 
-@app.get('/health')
+
+@app.route("/health")
 def health():
-    p,e = live_price()
-    return jsonify({'ok':True,'hiva_connected':e is None,'price':p,'error':e})
+    data = live_price()
 
-@app.get('/price')
+    return jsonify({
+        "status": "ok" if data["valid"] else "waiting_for_hiva",
+        **data
+    })
+
+
+@app.route("/price")
 def price_endpoint():
-    p,e = live_price()
-    return jsonify({'price':p,'error':e})
-
-@app.get('/check')
-def check_endpoint():
-    return jsonify(analyze_and_notify())
+    data = live_price()
+    return jsonify(data), 200 if data["valid"] else 503
 
 
-if __name__ == '__main__':
-    init_db()
-    threading.Thread(target=hiva_loop, daemon=True).start()
-    if TOKEN and CHAT_ID:
-        threading.Thread(target=telegram_loop, daemon=True).start()
-    port = int(os.getenv('PORT','8080'))
-    app.run(host='0.0.0.0', port=port)
+@app.route("/check")
+@app.route("/analysis")
+def analysis_endpoint():
+    return jsonify(analyze())
+
+
+# ---------------- START ----------------
+
+if __name__ == "__main__":
+    logging.info("ZARGOLD STARTING")
+    logging.info("PRICE SOURCE: HIVA")
+
+    threading.Thread(
+        target=hiva_worker,
+        daemon=True
+    ).start()
+
+    if TELEGRAM_TOKEN:
+        threading.Thread(
+            target=telegram_worker,
+            daemon=True
+        ).start()
+
+    port = int(os.getenv("PORT", "8080"))
+
+    app.run(
+        host="0.0.0.0",
+        port=port,
+        threaded=True
+    )
