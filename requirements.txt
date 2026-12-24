@@ -3,3 +3,5 @@ Flask
 websocket-client
 requests
 gunicorn
+pandas
+
