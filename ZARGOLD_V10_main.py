@@ -145,7 +145,7 @@ def hiva_worker():
                 on_error=lambda _ws, err: logging.warning("Hiva WS error: %s", err),
                 on_close=lambda _ws, code, msg: logging.warning("Hiva WS closed: %s %s", code, msg)
             )
-            ws.run_forever(
+header=["User-Agent: Mozilla/5.0"],
                 origin="https://hivaex.ir",
                 header=["User-Agent: Mozilla/5.0"],
                 ping_interval=25,
