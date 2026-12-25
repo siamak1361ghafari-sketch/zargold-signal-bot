@@ -133,7 +133,10 @@ def get_live_price():
 def hiva_on_open(ws):
     logging.info("Connected to Hiva")
     try:
-        ws.send(HIVA_SUB)
+        ws.send(json.dumps({
+    "action": "SubAdd",
+    "subs": [HIVA_SUB]
+}))
         logging.info("Hiva subscription sent: %s", HIVA_SUB)
     except Exception as exc:
         logging.error("Hiva subscription failed: %s", exc)
