@@ -142,7 +142,6 @@ def hiva_on_open(ws):
         logging.error("Hiva subscription failed: %s", exc)
         ws.close()
 
-
 def hiva_on_message(ws, message):
     global PRICE, PRICE_UPDATED
 
@@ -152,6 +151,9 @@ def hiva_on_message(ws, message):
 
         for item in items:
             if not isinstance(item, dict):
+                continue
+
+            if str(item.get("TYPE", "")).split(".")[0] != "0":
                 continue
 
             data = (
