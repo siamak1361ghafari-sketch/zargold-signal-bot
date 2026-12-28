@@ -25,7 +25,7 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(message)s"
 )
 
-HIVA_WS = "wss://hivaex.ir/ounce/ws/ounce/live-bars/"
+HIVA_WS = "wss://hivaex.ir/ounce/ws/ounce/live-bars"
 HIVA_SUB = "0~hivaex~ounce~gold"
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
