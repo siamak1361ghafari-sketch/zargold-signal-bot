@@ -25,7 +25,7 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(message)s"
 )
 
-HIVA_WS = "wss://hivaex.ir/ounce/ws/ounce/live-bars"
+HIVA_WS = "https://hivaex.ir/trade/classic/xaut"
 HIVA_BASE_URL = "https://hivaex.ir"
 HIVA_PROFILE_URL = "https://hivaex.ir/profile"
 HIVA_SUB = "0~hivaex~ounce~gold"
