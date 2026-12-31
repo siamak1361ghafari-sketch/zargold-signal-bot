@@ -152,6 +152,7 @@ def hiva_on_message(ws, message):
     try:
         payload = json.loads(message)
         logging.info("HIVA RAW MESSAGE: %s", message)
+
         items = payload if isinstance(payload, list) else [payload]
 
         for item in items:
@@ -168,11 +169,12 @@ def hiva_on_message(ws, message):
             )
 
             symbol = str(
-                data.get("TSYM", data.get("symbol", "gold"))
+                data.get("TSYM", data.get("symbol", ""))
             ).lower()
 
             if symbol not in (
-                "gold", "ounce", "xauusd", "xau/usd"
+                "gold", "ounce", "xauusd",
+                "xau/usd", "xaut"
             ):
                 continue
 
