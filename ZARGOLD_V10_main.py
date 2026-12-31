@@ -151,6 +151,7 @@ def hiva_on_message(ws, message):
 
     try:
         payload = json.loads(message)
+logging.info("HIVA RAW MESSAGE: %s", message)
         items = payload if isinstance(payload, list) else [payload]
 
         for item in items:
