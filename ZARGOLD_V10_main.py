@@ -30,6 +30,7 @@ logging.basicConfig(
 HIVA_WS = "wss://hivaex.ir/ounce/ws/ounce/live-bars"
 HIVA_BASE_URL = "https://hivaex.ir"
 HIVA_PROFILE_URL = "https://hivaex.ir/profile"
+HIVA_XAUT_PAGE_URL = "https://hivaex.ir/trade/classic/xaut"
 HIVA_SUB = "0~hivaex~ounce~gold"
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
