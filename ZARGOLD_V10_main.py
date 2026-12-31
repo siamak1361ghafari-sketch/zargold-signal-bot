@@ -149,10 +149,10 @@ def hiva_on_open(ws):
 def hiva_on_message(ws, message):
     global PRICE, PRICE_UPDATED
 
+    logging.info("HIVA RAW MESSAGE: %s", message)
+
     try:
         payload = json.loads(message)
-        logging.info("HIVA RAW MESSAGE: %s", message)
-
         items = payload if isinstance(payload, list) else [payload]
 
         for item in items:
@@ -188,8 +188,13 @@ def hiva_on_message(ws, message):
                         PRICE = value
                         PRICE_UPDATED = time.time()
 
+                    logging.info("HIVA PRICE UPDATED: %s", value)
+
     except Exception as exc:
-        logging.warning("Cannot parse Hiva message: %s", exc)
+        logging.warning(
+            "Cannot parse Hiva message: %s | RAW: %s",
+            exc, message
+        )
 
 
 def hiva_worker():
